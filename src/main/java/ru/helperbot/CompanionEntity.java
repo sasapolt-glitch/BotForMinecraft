@@ -738,19 +738,19 @@ public class CompanionEntity extends PathAwareEntity {
             int end = Math.min(path.getLength(), path.getCurrentNodeIndex() + 60);
             for (int i = path.getCurrentNodeIndex(); i < end; i++) {
                 PathNode n = path.getNode(i);
-                sw.spawnParticles(owner, ParticleTypes.END_ROD, true, n.x + 0.5, n.y + 0.2, n.z + 0.5, 1, 0, 0, 0, 0);
+                sw.spawnParticles(ParticleTypes.END_ROD, n.x + 0.5, n.y + 0.2, n.z + 0.5, 1, 0, 0, 0, 0);
             }
         }
         if (task == Task.GOTO && target != null) column(sw, owner, target);
         if (task == Task.BUILD && buildOrigin != null) column(sw, owner, buildOrigin);
         if (digPos != null) {
-            sw.spawnParticles(owner, ParticleTypes.CRIT, true, digPos.getX() + 0.5, digPos.getY() + 0.5, digPos.getZ() + 0.5, 6, 0.3, 0.3, 0.3, 0);
+            sw.spawnParticles(ParticleTypes.CRIT, digPos.getX() + 0.5, digPos.getY() + 0.5, digPos.getZ() + 0.5, 6, 0.3, 0.3, 0.3, 0);
         }
     }
 
     private void column(ServerWorld sw, ServerPlayerEntity owner, BlockPos p) {
         for (int i = 0; i < 6; i++) {
-            sw.spawnParticles(owner, ParticleTypes.HAPPY_VILLAGER, true, p.getX() + 0.5, p.getY() + i * 0.4, p.getZ() + 0.5, 1, 0, 0, 0, 0);
+            sw.spawnParticles(ParticleTypes.HAPPY_VILLAGER, p.getX() + 0.5, p.getY() + i * 0.4, p.getZ() + 0.5, 1, 0, 0, 0, 0);
         }
     }
 
