@@ -20,4 +20,4 @@ with:
 name: helperbot-jar
 path: |
 build/libs/*.jar
-!build/libs/*-sources.jar
+ build/libs/*-sources.jar
