@@ -28,6 +28,7 @@ import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.nbt.NbtCompound;
+import net.minecraft.particle.BlockStateParticleEffect;
 import net.minecraft.particle.ParticleTypes;
 import net.minecraft.registry.Registries;
 import net.minecraft.registry.tag.BlockTags;
@@ -161,6 +162,7 @@ public class CompanionEntity extends PathAwareEntity {
     // =====================================================================
     private static final double REACH2 = 2.5 * 2.5;        // ломает только вплотную (соседние блоки)
     private static final double BUILD_REACH2 = 9.5 * 9.5;   // «волшебная» дальность стройки
+    static final String VERSION = "v7";
     private static final double INF = 1e9;
     private static final Map<String, Integer> DEPTH = Map.of("coal", 45, "copper", 45, "iron", 16, "gold", -16,
             "lapis", 0, "redstone", -50, "diamond", -50, "ore", 20);   // на какой глубине обычно искать
@@ -240,6 +242,23 @@ public class CompanionEntity extends PathAwareEntity {
     private BlockPos pkFrom;
     private int pkPhase;
     private Vec3d pkStart;
+    // очередь команд («сделай А, потом Б»)
+    private final ArrayDeque<String> queue = new ArrayDeque<>();
+    // сторожевой таймер: если завис — пробует по-другому
+    private Vec3d wdPos = Vec3d.ZERO;
+    private int wdMined = -1, wdPlan = -1, wdStep = -1;
+    private long lastProgress;
+    // «карта мира»: бот заранее знает, где что лежит
+    private static final Res[] INDEXED = {Res.STONE, Res.COAL, Res.IRON, Res.COPPER, Res.GOLD, Res.REDSTONE, Res.LAPIS, Res.DIAMOND,
+            Res.EMERALD, Res.WOOD, Res.SAND, Res.GRAVEL, Res.CLAY, Res.OBSIDIAN};
+    private static final Set<String> INDEX_KEYS = new HashSet<>();
+    private static final Map<Block, Res> BLOCK_RES = new HashMap<>();
+    private static boolean blockResReady;
+    private final Map<Long, Map<String, List<BlockPos>>> world = new HashMap<>();
+    private final Map<Long, Long> indexedAt = new HashMap<>();
+    private final ArrayDeque<int[]> indexQueue = new ArrayDeque<>();
+    private Wood curWood;
+    private boolean findOnly;
 
     // низкоуровневые действия
     private enum ActType { BREAK, PLACE, MOVE, PILLAR, PARKOUR }
@@ -397,7 +416,7 @@ public class CompanionEntity extends PathAwareEntity {
         return Text.literal("<").append(Text.literal("Бот").formatted(Formatting.AQUA)).append(Text.literal(">"));
     }
 
-    public void sayBirth() { say(pick(BIRTH)); }
+    public void sayBirth() { say(pick(BIRTH) + " [мод " + VERSION + "]"); }
 
     // =====================================================================
     //  Команды
@@ -432,6 +451,7 @@ public class CompanionEntity extends PathAwareEntity {
         needBlocks = false;
         moveFailed = false;
         scan = null;
+        findOnly = false;
     }
 
     private void startMine(Res r, int n, Runnable then) {
@@ -473,6 +493,20 @@ public class CompanionEntity extends PathAwareEntity {
     public void onOwnerChat(ServerPlayerEntity owner, String raw) {
         String t = raw.toLowerCase(Locale.ROOT).trim();
         if (!WORD_BOT.matcher(t).find()) return;
+
+        // очередь команд: «бот добудь 20 дерева, потом построй дом; потом отдай»
+        if (!t.contains("запомни") && (t.contains(" потом ") || t.contains(" затем ") || t.contains(";") || t.contains("после этого"))) {
+            String[] seq = t.split("\\s*(?:;|,?\\s+потом\\s+|,?\\s+затем\\s+|,?\\s+после этого\\s+)\\s*");
+            if (seq.length > 1) {
+                queue.clear();
+                for (int i = 1; i < seq.length; i++) {
+                    if (!seq[i].isBlank()) queue.add(seq[i].trim());
+                }
+                say("Понял, сделаю по очереди: " + seq.length + " дел.");
+                onOwnerChat(owner, seq[0]);
+                return;
+            }
+        }
 
         // --- обучение ---
         String r0 = raw.trim();
@@ -542,6 +576,15 @@ public class CompanionEntity extends PathAwareEntity {
             return;
         }
 
+        if (has(t, "версия", "какая версия")) {
+            say("Helper Bot " + VERSION + ": A*-путь, паркур, карта мира, очередь команд, охрана.");
+            return;
+        }
+        if (has(t, "где ") && getWorld() instanceof ServerWorld sws) {
+            Res rr = parseRes(t);
+            if (rr != null) { reportWhere(sws, rr); return; }
+        }
+
         // --- как в Baritone: иди на x y z / спустись на y ---
         if (has(t, "иди", "пойди", "ступай", "координат", "спустись", "поднимись", "копай вниз", "goto")) {
             List<Integer> nums = new ArrayList<>();
@@ -576,7 +619,7 @@ public class CompanionEntity extends PathAwareEntity {
         if (has(t, "спасиб", "благодар")) { say(pick(THANKS)); return; }
         if (has(t, "молодец", "красав", "умница", "круто")) { say(pick(PRAISE)); return; }
         if (has(t, "как тебя зовут", "ты кто", "кто ты")) { say(pick(WHO)); return; }
-        if (has(t, "стоп", "стой", "хватит", "отмена")) { stopWork(); say("Остановился."); return; }
+        if (has(t, "стоп", "стой", "хватит", "отмена")) { queue.clear(); stopWork(); say("Остановился."); return; }
 
         // --- работа ---
         if (has(t, "построй", "строй", "постро")) {
@@ -587,7 +630,16 @@ public class CompanionEntity extends PathAwareEntity {
             startBuild(c.add(-ds.w() / 2, 0, -ds.d() / 2), ds);
             return;
         }
-        if (has(t, "добуд", "накопай", "копай", "руби", "нарубай", "собери", "принеси", "добыч", "найди")) {
+        if (has(t, "найди", "покажи", "отведи к", "иди к ", "подойди к")) {
+            Res fr = parseRes(t);
+            if (fr != null) {
+                startMine(fr, 1, null);
+                findOnly = true;
+                say(pick(ACK) + " Иду к ближайшему: " + fr.title + ". Всё, что мешает, сломаю.");
+                return;
+            }
+        }
+        if (has(t, "добуд", "накопай", "копай", "руби", "нарубай", "собери", "принеси", "добыч")) {
             Res r = parseRes(t);
             if (r == null) { say("Не понял, что добывать. Скажи: дерево, камень, уголь, железо, золото, алмазы, песок, руду... или название блока."); return; }
             Matcher m = NUMBER.matcher(t);
@@ -602,8 +654,8 @@ public class CompanionEntity extends PathAwareEntity {
         if (has(t, "инвентар", "что у тебя", "рюкзак")) { reportInventory(); return; }
         if (has(t, "что делаешь", "статус", "чем занят")) { say("Сейчас: " + thought + "."); return; }
         if (has(t, "помоги", "помощь", "что умеешь", "команды")) {
-            say("Пиши «бот ...»: иди сюда · за мной · стоп · добудь <что угодно> [число] · построй дом/башню/хижину/каменный дом/длинный дом · отдай · что у тебя · "
-                    + "запомни место <имя> · иди на <имя> · запомни: фраза = ответ · иди на x y z · спустись на y · охраняй · танцуй · что под нами · где ты · что ты знаешь · забудь. ПКМ по мне: дай предмет в руке (или пустой рукой с Shift — отдам всё). "
+            say("Мод " + VERSION + ". Пиши «бот ...»: иди сюда · за мной · стоп · добудь <что угодно> [число] · построй дом/башню/хижину/каменный дом/длинный дом · отдай · что у тебя · "
+                    + "запомни место <имя> · иди на <имя> · запомни: фраза = ответ · где <ресурс> · «делай А, потом Б» · иди на x y z · спустись на y · охраняй · танцуй · что под нами · где ты · что ты знаешь · забудь. ПКМ по мне: дай предмет в руке (или пустой рукой с Shift — отдам всё). "
                     + "Палкой тыкай в землю (даже на дерево!) — пойду туда.");
             return;
         }
@@ -679,6 +731,8 @@ public class CompanionEntity extends PathAwareEntity {
         tickWater(sw, owner);
         if (age % 20 == 0) updateChunks(sw, owner);
         updateSprint();
+        if (age % 6 == 0) indexStep(sw);
+        if (age % 20 == 0) watchdog(sw);
         boolean busy = combat(sw, owner);
 
         if (task != Task.MINE && task != Task.BUILD && task != Task.GOTO) acts.clear();
@@ -708,6 +762,10 @@ public class CompanionEntity extends PathAwareEntity {
 
     private void tickIdle(ServerPlayerEntity owner) {
         if (danceUntil > age) { dance(); return; }
+        if (!queue.isEmpty() && owner != null) {                  // следующее дело из очереди
+            onOwnerChat(owner, "бот " + queue.pollFirst());
+            return;
+        }
         thought = "жду приказов";
         if (owner != null) {
             if (squaredDistanceTo(owner) < 64) getLookControl().lookAt(owner, 30f, 30f);
@@ -746,8 +804,16 @@ public class CompanionEntity extends PathAwareEntity {
             return;
         }
         BlockPos t = target;
+        // последние шаги — строго в центр нужного блока
+        boolean onSpot = hdist(t) < 0.45 && Math.abs(getY() - t.getY()) < 1.1;
+        if (!onSpot && hdist(t) < 1.6 && Math.abs(getY() - t.getY()) < 1.2 && isOnGround() && acts.isEmpty()
+                && free(sw, t) && solid(sw, t.down())) {
+            acts.add(new Act(ActType.MOVE, t));
+            thought = "встаю точно на блок";
+            return;
+        }
         boolean arrived = moveTowards(sw, t, () -> BotPathfinder.Goal.exact(t),
-                () -> hdist(t) < 1.6 && Math.abs(getY() - t.getY()) < 1.7, "к точке");
+                () -> hdist(t) < 0.45 && Math.abs(getY() - t.getY()) < 1.1, "к точке");
         if (arrived) {
             task = Task.IDLE;
             mvMode = M_NONE;
@@ -848,6 +914,16 @@ public class CompanionEntity extends PathAwareEntity {
         Set<BlockPos> blocked = new HashSet<>(badSpots);
         blocked.addAll(tempBlocked);
         BotPathfinder.Result r = BotPathfinder.find(sw, this, getBlockPos(), goal, blocked, 5000, 40_000_000L);
+        if (r == null || r.steps().isEmpty()) {          // ещё раз, подольше
+            r = BotPathfinder.find(sw, this, getBlockPos(), goal, blocked, 20000, 120_000_000L);
+        }
+        if ((r == null || r.steps().isEmpty()) && mvGoal != null) {    // напролом: короткий рывок сквозь всё в сторону цели
+            BlockPos f0 = getBlockPos();
+            BlockPos wp = f0.add(Integer.signum(mvGoal.getX() - f0.getX()) * 5, Integer.signum(mvGoal.getY() - f0.getY()) * 3,
+                    Integer.signum(mvGoal.getZ() - f0.getZ()) * 5);
+            r = BotPathfinder.find(sw, this, f0, BotPathfinder.Goal.near(wp, 1.5), blocked, 6000, 60_000_000L);
+            if (r != null && !r.steps().isEmpty()) bump("bulldoze");
+        }
         if (r == null || r.steps().isEmpty()) {
             bump("nopath");
             lastFail = "пути нет: вода/лава, неломаемые блоки или нет материалов";
@@ -1132,7 +1208,11 @@ public class CompanionEntity extends PathAwareEntity {
         }
         getLookControl().lookAt(c);
         digTicks++;
-        if (digTicks % 5 == 0) swingHand(Hand.MAIN_HAND);
+        if (digTicks % 4 == 1) {
+            swingHand(Hand.MAIN_HAND, true);
+            sw.playSound(null, pos, st.getSoundGroup().getHitSound(), SoundCategory.BLOCKS, 0.6f, 0.85f);
+            sw.spawnParticles(new BlockStateParticleEffect(ParticleTypes.BLOCK, st), c.x, c.y, c.z, 5, 0.25, 0.25, 0.25, 0.05);
+        }
         sw.setBlockBreakingInfo(getId(), pos, Math.min(9, 10 * digTicks / digNeed));
         if (digTicks >= digNeed) {
             harvest(sw, pos, st);
@@ -1199,8 +1279,8 @@ public class CompanionEntity extends PathAwareEntity {
         }
         getLookControl().lookAt(c);
         sw.setBlockState(pos, b.getDefaultState());
-        sw.playSound(null, pos, SoundEvents.BLOCK_STONE_PLACE, SoundCategory.BLOCKS, 1f, 1f);
-        swingHand(Hand.MAIN_HAND);
+        sw.playSound(null, pos, b.getDefaultState().getSoundGroup().getPlaceSound(), SoundCategory.BLOCKS, 1f, 1f);
+        swingHand(Hand.MAIN_HAND, true);
         return true;
     }
 
@@ -1212,6 +1292,7 @@ public class CompanionEntity extends PathAwareEntity {
         double hd = dx * dx + dz * dz;
         if (hd < 0.2 && Math.abs(getY() - c.y) < 1.2) return true;
         getMoveControl().moveTo(c.x, c.y, c.z, 1.0);
+        getLookControl().lookAt(c.x, getEyeY(), c.z);                 // смотрит, куда идёт
         if (c.y > getY() + 0.5 && isOnGround() && hd < 2.5) getJumpControl().setActive();
         return false;
     }
@@ -1254,7 +1335,7 @@ public class CompanionEntity extends PathAwareEntity {
         getMoveControl().moveTo(c.x, c.y, c.z, 1.0);
         if (isOnGround() && hd > 1.2) {
             Vec3d dir = new Vec3d(dx, 0, dz).normalize();
-            BlockPos ahead = BlockPos.ofFloor(getX() + dir.x * 0.45, getY() - 0.5, getZ() + dir.z * 0.45);
+            BlockPos ahead = BlockPos.ofFloored(getX() + dir.x * 0.45, getY() - 0.5, getZ() + dir.z * 0.45);
             if (!solid(sw, ahead)) getJumpControl().setActive();   // край — прыгаем
         }
         return false;
@@ -1278,8 +1359,8 @@ public class CompanionEntity extends PathAwareEntity {
                     return false;
                 }
                 sw.setBlockState(base, b.getDefaultState());
-                sw.playSound(null, base, SoundEvents.BLOCK_STONE_PLACE, SoundCategory.BLOCKS, 1f, 1f);
-                swingHand(Hand.MAIN_HAND);
+                sw.playSound(null, base, b.getDefaultState().getSoundGroup().getPlaceSound(), SoundCategory.BLOCKS, 1f, 1f);
+                swingHand(Hand.MAIN_HAND, true);
                 pillarPlaced = true;
             }
             return false;
@@ -1376,6 +1457,8 @@ public class CompanionEntity extends PathAwareEntity {
         if (mineTarget == null) {
             if (exploring) { runExplore(sw); return; }
             if (scan == null) {
+                BlockPos known = INDEX_KEYS.contains(res.key) ? indexBest(sw, res, getBlockPos()) : null;   // карта мира
+                if (known != null) { setMineTarget(known); return; }
                 scan = new ScanJob(res, getBlockPos(), 5, 70, 30);
                 thought = "осматриваюсь...";
             }
@@ -1396,6 +1479,7 @@ public class CompanionEntity extends PathAwareEntity {
             return;
         }
         if (getEyePos().squaredDistanceTo(Vec3d.ofCenter(mineTarget)) <= REACH2) {
+            if (findOnly) { finishFind(); return; }
             getNavigation().stop();
             mvMode = M_NONE;
             mvGoal = null;
@@ -1426,6 +1510,7 @@ public class CompanionEntity extends PathAwareEntity {
     }
 
     private void onTargetMined(BlockPos pos) {
+        forgetIndex(pos, res);
         mined++;
         gainXp(1);
         List<BlockPos> l = spots.computeIfAbsent(res.key, k -> new ArrayList<>());
@@ -1434,6 +1519,17 @@ public class CompanionEntity extends PathAwareEntity {
         l.add(0, f);
         while (l.size() > 5) l.remove(l.size() - 1);
         if (res.key.equals("diamond")) say("АЛМАЗ! Ура!");
+    }
+
+    private void finishFind() {
+        BlockPos t = mineTarget;
+        getNavigation().stop();
+        say("Вот он — " + res.title + ": " + t.getX() + " " + t.getY() + " " + t.getZ() + ". Добыть? Скажи «бот добудь " + res.title + "».");
+        task = Task.IDLE;
+        findOnly = false;
+        mineTarget = null;
+        afterMine = null;
+        resetMove();
     }
 
     private void finishMine() {
@@ -1645,12 +1741,56 @@ public class CompanionEntity extends PathAwareEntity {
         for (Design ds : DESIGNS) {
             for (String k : ds.keys()) if (t.contains(k)) return ds;
         }
-        Design ds;
-        int tries = 0;
-        do {
-            ds = DESIGNS[random.nextInt(DESIGNS.length)];
-        } while (ds == lastDesign && ++tries < 8);
-        return ds;
+        if (random.nextInt(3) == 0) {
+            Design ds;
+            int tries = 0;
+            do {
+                ds = DESIGNS[random.nextInt(DESIGNS.length)];
+            } while (ds == lastDesign && ++tries < 8);
+            return ds;
+        }
+        return randomDesign();
+    }
+
+    /** Случайный проект: размер, материал стен, форма крыши, этажность — каждый раз новый дом. */
+    private Design randomDesign() {
+        int[] ws = {5, 7, 9};
+        int[] dz = {5, 7};
+        int w = ws[random.nextInt(ws.length)], d = dz[random.nextInt(dz.length)];
+        Mat[] walls = {Mat.PLANK, Mat.COBBLE, Mat.LOG};
+        Mat wall = walls[random.nextInt(walls.length)];
+        RoofType roof = RoofType.values()[random.nextInt(RoofType.values().length)];
+        boolean two = random.nextInt(3) == 0;
+        String mat = wall == Mat.PLANK ? "деревянный" : wall == Mat.COBBLE ? "каменный" : "срубовый";
+        String rf = roof == RoofType.GABLE ? "двускатной" : roof == RoofType.HIP ? "шатровой" : "плоской";
+        String name = (two ? "двухэтажный " : "") + mat + " дом " + w + "×" + d + " с " + rf + " крышей";
+        return new Design(name, new String[0], w, d, two ? 7 : 3, wall, roof, two);
+    }
+
+    // ---- породы дерева: дом получается из того дерева, которое бот нарубил ----
+    private record Wood(Block planks, Block stairs, Block fence, Block door, Block log) { }
+
+    private static final Wood[] WOODS = {
+            new Wood(Blocks.OAK_PLANKS, Blocks.OAK_STAIRS, Blocks.OAK_FENCE, Blocks.OAK_DOOR, Blocks.OAK_LOG),
+            new Wood(Blocks.SPRUCE_PLANKS, Blocks.SPRUCE_STAIRS, Blocks.SPRUCE_FENCE, Blocks.SPRUCE_DOOR, Blocks.SPRUCE_LOG),
+            new Wood(Blocks.BIRCH_PLANKS, Blocks.BIRCH_STAIRS, Blocks.BIRCH_FENCE, Blocks.BIRCH_DOOR, Blocks.BIRCH_LOG),
+            new Wood(Blocks.JUNGLE_PLANKS, Blocks.JUNGLE_STAIRS, Blocks.JUNGLE_FENCE, Blocks.JUNGLE_DOOR, Blocks.JUNGLE_LOG),
+            new Wood(Blocks.ACACIA_PLANKS, Blocks.ACACIA_STAIRS, Blocks.ACACIA_FENCE, Blocks.ACACIA_DOOR, Blocks.ACACIA_LOG),
+            new Wood(Blocks.DARK_OAK_PLANKS, Blocks.DARK_OAK_STAIRS, Blocks.DARK_OAK_FENCE, Blocks.DARK_OAK_DOOR, Blocks.DARK_OAK_LOG),
+            new Wood(Blocks.MANGROVE_PLANKS, Blocks.MANGROVE_STAIRS, Blocks.MANGROVE_FENCE, Blocks.MANGROVE_DOOR, Blocks.MANGROVE_LOG),
+            new Wood(Blocks.CHERRY_PLANKS, Blocks.CHERRY_STAIRS, Blocks.CHERRY_FENCE, Blocks.CHERRY_DOOR, Blocks.CHERRY_LOG)};
+
+    private Wood wood() { return curWood != null ? curWood : WOODS[0]; }
+
+    private Wood chooseWood() {
+        Wood best = null;
+        int bc = 0;
+        for (Wood w : WOODS) {
+            Item it = w.log().asItem();
+            int n = count(st -> st.isOf(it));
+            if (n > bc) { bc = n; best = w; }
+        }
+        return best != null ? best : WOODS[random.nextInt(WOODS.length)];
     }
 
     private void startBuild(BlockPos origin, Design ds) {
@@ -1718,7 +1858,8 @@ public class CompanionEntity extends PathAwareEntity {
                     l.add(new Place(o.add(x, 4, z), Mat.PLANK, null, false));
                 }
             }
-            for (int y = 1; y <= h + 1; y++) l.add(new Place(o.add(doorX, y, d - 2), Mat.LADDER, Direction.NORTH, false));
+            int top = ds.roof() == RoofType.FLAT ? h + 1 : h;
+            for (int y = 1; y <= top; y++) l.add(new Place(o.add(doorX, y, d - 2), Mat.LADDER, Direction.NORTH, false));
         }
         // крыша
         switch (ds.roof()) {
@@ -1844,6 +1985,7 @@ public class CompanionEntity extends PathAwareEntity {
             startMine(Res.STONE, shortCobble, this::continueBuild);
             return;
         }
+        curWood = chooseWood();
         stopWork();
         task = Task.BUILD;
         setTool(Items.IRON_AXE);
@@ -1928,28 +2070,27 @@ public class CompanionEntity extends PathAwareEntity {
                 if (take(COBBLE_P, 1)) st = Blocks.COBBLESTONE.getDefaultState();
             }
             case LOG, LOG_X -> {
-                Block b = takeLogBlock();
-                if (b != null) {
-                    st = b.getDefaultState();
+                if (take(LOGS_P, 1)) {
+                    st = wood().log().getDefaultState();
                     if (pl.mat == Mat.LOG_X && st.contains(PillarBlock.AXIS)) st = st.with(PillarBlock.AXIS, Direction.Axis.X);
                 }
             }
             case PLANK -> {
-                if (takePlank(1)) st = Blocks.OAK_PLANKS.getDefaultState();
+                if (takePlank(1)) st = wood().planks().getDefaultState();
             }
             case STAIR -> {
-                if (takePlank(1)) st = Blocks.OAK_STAIRS.getDefaultState().with(StairsBlock.FACING, pl.dir);
+                if (takePlank(1)) st = wood().stairs().getDefaultState().with(StairsBlock.FACING, pl.dir);
             }
             case WINDOW -> {
                 if (take(s -> s.isOf(Items.GLASS) || s.isIn(ItemTags.SAND), 1)) st = Blocks.GLASS_PANE.getDefaultState();
-                else if (takePlank(1)) st = Blocks.OAK_FENCE.getDefaultState();
+                else if (takePlank(1)) st = wood().fence().getDefaultState();
             }
             case LADDER -> {
                 if (takePlank(1)) st = Blocks.LADDER.getDefaultState().with(LadderBlock.FACING, pl.dir);
             }
             case DOOR -> {
                 if (takePlank(2)) {
-                    st = Blocks.OAK_DOOR.getDefaultState().with(DoorBlock.FACING, pl.dir).with(DoorBlock.HALF, DoubleBlockHalf.LOWER);
+                    st = wood().door().getDefaultState().with(DoorBlock.FACING, pl.dir).with(DoorBlock.HALF, DoubleBlockHalf.LOWER);
                 }
             }
         }
@@ -1958,8 +2099,8 @@ public class CompanionEntity extends PathAwareEntity {
         if (pl.mat == Mat.DOOR) {
             sw.setBlockState(pl.pos.up(), st.with(DoorBlock.HALF, DoubleBlockHalf.UPPER));
         }
-        sw.playSound(null, pl.pos, SoundEvents.BLOCK_WOOD_PLACE, SoundCategory.BLOCKS, 1f, 1f);
-        swingHand(Hand.MAIN_HAND);
+        sw.playSound(null, pl.pos, st.getSoundGroup().getPlaceSound(), SoundCategory.BLOCKS, 1f, 1f);
+        swingHand(Hand.MAIN_HAND, true);
         return true;
     }
 
@@ -2041,6 +2182,149 @@ public class CompanionEntity extends PathAwareEntity {
     private void column(ServerWorld sw, BlockPos p) {
         for (int i = 0; i < 6; i++) {
             sw.spawnParticles(ParticleTypes.HAPPY_VILLAGER, p.getX() + 0.5, p.getY() + i * 0.4, p.getZ() + 0.5, 1, 0, 0, 0, 0);
+        }
+    }
+
+    // =====================================================================
+    //  Карта мира: бот заранее знает, где лежат руды, деревья, песок и т.д. (обновляется по чанку в фоне)
+    // =====================================================================
+    private static void ensureBlockRes() {
+        if (blockResReady) return;
+        blockResReady = true;
+        for (Res r : INDEXED) INDEX_KEYS.add(r.key);
+        for (Block b : Registries.BLOCK) {
+            BlockState d = b.getDefaultState();
+            for (Res r : INDEXED) {
+                if (r.test.test(d)) { BLOCK_RES.put(b, r); break; }
+            }
+        }
+    }
+
+    private void indexStep(ServerWorld sw) {
+        ensureBlockRes();
+        if (indexQueue.isEmpty()) {
+            BlockPos o = getBlockPos();
+            int ocx = o.getX() >> 4, ocz = o.getZ() >> 4;
+            List<int[]> cs = new ArrayList<>();
+            for (int dx = -6; dx <= 6; dx++) {
+                for (int dz = -6; dz <= 6; dz++) {
+                    int cx = ocx + dx, cz = ocz + dz;
+                    Long at = indexedAt.get(pk(cx, cz));
+                    if (at != null && age - at < 6000) continue;
+                    if (!sw.isChunkLoaded(cx, cz)) continue;
+                    cs.add(new int[]{cx, cz});
+                }
+            }
+            cs.sort(Comparator.comparingInt(c -> (c[0] - ocx) * (c[0] - ocx) + (c[1] - ocz) * (c[1] - ocz)));
+            indexQueue.addAll(cs);
+            if (world.size() > 700) world.keySet().removeIf(k -> Math.abs(px(k) - ocx) > 12 || Math.abs(pz(k) - ocz) > 12);
+            return;
+        }
+        int[] c = indexQueue.pollFirst();
+        indexChunk(sw, c[0], c[1]);
+    }
+
+    private void indexChunk(ServerWorld sw, int cx, int cz) {
+        long key = pk(cx, cz);
+        indexedAt.put(key, (long) age);
+        if (!sw.isChunkLoaded(cx, cz)) return;
+        Map<String, List<BlockPos>> found = new HashMap<>();
+        int by = getBlockPos().getY();
+        int minY = Math.max(sw.getBottomY(), by - 90), maxY = by + 50;
+        BlockPos.Mutable m = new BlockPos.Mutable();
+        for (int x = cx << 4; x < (cx << 4) + 16; x++) {
+            for (int z = cz << 4; z < (cz << 4) + 16; z++) {
+                for (int y = minY; y <= maxY; y++) {
+                    m.set(x, y, z);
+                    BlockState bs = sw.getBlockState(m);
+                    if (bs.isAir()) continue;
+                    Res r = BLOCK_RES.get(bs.getBlock());
+                    if (r == null) continue;
+                    List<BlockPos> l = found.computeIfAbsent(r.key, k -> new ArrayList<>());
+                    int cap = r == Res.STONE ? 12 : r == Res.WOOD ? 24 : (r == Res.SAND || r == Res.GRAVEL || r == Res.CLAY) ? 16 : 40;
+                    if (l.size() >= cap) continue;
+                    if (r == Res.STONE && !exposed(sw, m)) continue;     // камень: помним только доступные места
+                    l.add(m.toImmutable());
+                }
+            }
+        }
+        if (found.isEmpty()) world.remove(key);
+        else world.put(key, found);
+    }
+
+    private BlockPos indexBest(ServerWorld sw, Res r, BlockPos from) {
+        List<BlockPos> cand = new ArrayList<>();
+        for (Map<String, List<BlockPos>> m : world.values()) {
+            List<BlockPos> l = m.get(r.key);
+            if (l != null) cand.addAll(l);
+        }
+        if (cand.isEmpty()) return null;
+        cand.sort(Comparator.comparingDouble(p -> Math.hypot(p.getX() - from.getX(), p.getZ() - from.getZ()) + 1.5 * Math.abs(p.getY() - from.getY())));
+        int tested = 0;
+        for (BlockPos p : cand) {
+            if (tested++ > 25) break;
+            if (!sw.isChunkLoaded(p.getX() >> 4, p.getZ() >> 4)) continue;
+            if (!r.test.test(sw.getBlockState(p))) { forgetIndex(p, r); continue; }
+            if (badSpots.contains(p) || touchesWater(sw, p) || dangerous(sw, p)) continue;
+            return p;
+        }
+        return null;
+    }
+
+    private void forgetIndex(BlockPos p, Res r) {
+        if (r == null) return;
+        Map<String, List<BlockPos>> m = world.get(pk(p.getX() >> 4, p.getZ() >> 4));
+        if (m == null) return;
+        List<BlockPos> l = m.get(r.key);
+        if (l != null) l.remove(p);
+    }
+
+    private void reportWhere(ServerWorld sw, Res r) {
+        BlockPos from = getBlockPos();
+        BlockPos hit = INDEX_KEYS.contains(r.key) ? indexBest(sw, r, from) : null;
+        if (hit == null) {
+            ScanJob j = new ScanJob(r, from, 4, 40, 20);
+            while (!j.step(sw, 40)) { }
+            hit = j.best;
+        }
+        if (hit == null) {
+            say("Пока не вижу: " + r.title + ". Скажи «бот добудь " + r.title + "» — пойду искать.");
+            return;
+        }
+        say("Ближайшее (" + r.title + "): " + hit.getX() + " " + hit.getY() + " " + hit.getZ()
+                + ", до него " + (int) Math.sqrt(from.getSquaredDistance(hit)) + " блоков.");
+    }
+
+    // =====================================================================
+    //  Сторожевой таймер: если 15 секунд нет прогресса — бросает неудачную цель и пробует иначе
+    // =====================================================================
+    private void watchdog(ServerWorld sw) {
+        if (task == Task.IDLE || task == Task.FOLLOW) { lastProgress = age; return; }
+        Vec3d p = getPos();
+        boolean progress = p.squaredDistanceTo(wdPos) > 0.5 || mined != wdMined || planIdx != wdPlan || stepIdx != wdStep
+                || curDig != null || fightTarget != null || danceUntil > age || scan != null;
+        wdPos = p;
+        wdMined = mined;
+        wdPlan = planIdx;
+        wdStep = stepIdx;
+        if (progress) { lastProgress = age; return; }
+        if (age - lastProgress < 300) return;
+        lastProgress = age;
+        bump("watchdog");
+        say("Что-то я завис — пробую по-другому.");
+        acts.clear();
+        clearDig();
+        switch (task) {
+            case MINE -> {
+                if (mineTarget != null) failTarget();
+                else { exploring = false; scan = null; resetMove(); }
+            }
+            case GOTO -> resetMove();
+            case BUILD -> {
+                resetMove();
+                if (planIdx < plan.size()) planIdx++;
+            }
+            default -> { }
         }
     }
 
@@ -2148,7 +2432,7 @@ public class CompanionEntity extends PathAwareEntity {
             getNavigation().stop();
             getLookControl().lookAt(best, 30f, 30f);
             if (attackCooldown <= 0) {
-                swingHand(Hand.MAIN_HAND);
+                swingHand(Hand.MAIN_HAND, true);
                 best.damage(sw, sw.getDamageSources().mobAttack(this), 6f);
                 attackCooldown = 12;
             }

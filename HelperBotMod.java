@@ -91,6 +91,10 @@ public class HelperBotMod implements ModInitializer {
                             bot.sayBirth();
                             return 1;
                         }))
+                        .then(CommandManager.literal("version").executes(ctx -> {
+                            ctx.getSource().sendFeedback(() -> Text.literal("Helper Bot " + CompanionEntity.VERSION), false);
+                            return 1;
+                        }))
                         .then(CommandManager.literal("dismiss").executes(ctx -> {
                             ServerPlayerEntity p = ctx.getSource().getPlayerOrThrow();
                             CompanionEntity bot = findBot(p);
