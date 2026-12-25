@@ -1,7 +1,9 @@
 name: build
+
 on:
   push:
   workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -18,4 +20,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: helperbot-jar
-          path: build/libs/helperbot-1.0.0.jar
+          path: build/libs/*.jar
